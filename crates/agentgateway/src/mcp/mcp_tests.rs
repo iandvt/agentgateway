@@ -10710,3 +10710,282 @@ async fn upstream_calls_proxy_grpc_policy() {
 		"application/grpc"
 	);
 }
+
+/// An MCP backend whose only target is a Kubernetes Service with a Service-targeted (portless)
+/// activation policy, as the controller emits for Option B.
+struct McpActivation {
+	t: TestBind,
+	prev: crate::store::DiscoveryPreviousState,
+	upstream: SocketAddr,
+}
+
+impl McpActivation {
+	const NAMESPACE: &str = "apps";
+	const HOSTNAME: &str = "mcp.apps.svc.cluster.local";
+	const BACKEND: &str = "mcp.apps.svc.cluster.local:80";
+	const PORT: u16 = 80;
+
+	fn key() -> crate::types::discovery::NamespacedHostname {
+		crate::types::discovery::NamespacedHostname {
+			namespace: Self::NAMESPACE.into(),
+			hostname: Self::HOSTNAME.into(),
+		}
+	}
+
+	fn new(upstream: SocketAddr, stateful: bool) -> Self {
+		use crate::types::agent::{
+			Backend, BackendTarget, BackendWithPolicies, McpBackend, McpTarget as AgentMcpTarget,
+			McpTargetSpec, PolicyType, ResourceName, SimpleBackendReference, StreamableHTTPTargetSpec,
+		};
+		let mut t = setup_proxy_test("{}")
+			.unwrap()
+			.with_bind(simple_bind())
+			.with_route(basic_named_route("/mcp-svc".into()));
+		let backend = Backend::MCP(
+			ResourceName::new("mcp-svc".into(), "".into()),
+			McpBackend {
+				targets: vec![Arc::new(AgentMcpTarget {
+					name: "mcp".into(),
+					condition: None,
+					spec: McpTargetSpec::Mcp(StreamableHTTPTargetSpec {
+						backend: SimpleBackendReference::Service {
+							name: Self::key(),
+							port: Self::PORT,
+						},
+						path: "/mcp".to_string(),
+					}),
+					list_cache: None,
+					list_responses: Default::default(),
+				})],
+				stateful,
+				prefix_mode: Default::default(),
+				failure_mode: FailureMode::FailClosed,
+				session_idle_ttl: crate::mcp::DEFAULT_SESSION_IDLE_TTL,
+				sse_keep_alive: None,
+				dns_rebinding_protection: false,
+				server: None,
+			},
+		);
+		t.pi.stores.binds.write().insert_backend(
+			backend.name(),
+			BackendWithPolicies {
+				backend,
+				inline_policies: vec![],
+			},
+		);
+		t.with_policy(TargetedPolicy {
+			key: "activation".into(),
+			name: None,
+			creation_timestamp: 0,
+			target: PolicyTarget::Backend(BackendTarget::Service {
+				hostname: Self::HOSTNAME.into(),
+				namespace: Self::NAMESPACE.into(),
+				port: None,
+			}),
+			inheritance: Default::default(),
+			policy: PolicyType::Backend(BackendTrafficPolicy::Activation(
+				crate::proxy::activation::Policy {
+					max_wait: std::time::Duration::from_secs(30),
+					max_pending_requests: std::num::NonZeroU32::new(4).unwrap(),
+				},
+			)),
+		});
+		let mut m = Self {
+			t,
+			prev: Default::default(),
+			upstream,
+		};
+		m.sync(false);
+		m
+	}
+
+	fn sync(&mut self, with_endpoint: bool) {
+		let service = crate::types::discovery::Service {
+			name: "mcp".into(),
+			namespace: Self::NAMESPACE.into(),
+			hostname: Self::HOSTNAME.into(),
+			ports: std::collections::HashMap::from([(Self::PORT, Self::PORT)]),
+			..Default::default()
+		};
+		let workloads = if with_endpoint {
+			vec![crate::store::LocalWorkload {
+				workload: crate::types::discovery::Workload {
+					uid: "mcp-0".into(),
+					name: "mcp-0".into(),
+					namespace: Self::NAMESPACE.into(),
+					workload_ips: vec![self.upstream.ip()],
+					..Default::default()
+				},
+				services: std::collections::HashMap::from([(
+					format!("{}/{}", Self::NAMESPACE, Self::HOSTNAME),
+					std::collections::HashMap::from([(Self::PORT, self.upstream.port())]),
+				)]),
+			}]
+		} else {
+			vec![]
+		};
+		let prev = std::mem::take(&mut self.prev);
+		self.prev = self
+			.t
+			.pi
+			.stores
+			.discovery
+			.sync_local(vec![service], workloads, prev)
+			.unwrap();
+	}
+
+	fn pending(&self) -> i64 {
+		self
+			.t
+			.pi
+			.metrics
+			.backend_activation_pending_requests
+			.get_or_create(&crate::telemetry::metrics::BackendLabels {
+				backend: strng::new(Self::BACKEND).into(),
+			})
+			.get()
+	}
+
+	fn outcomes(&self, outcome: crate::proxy::activation::ActivationOutcome) -> u64 {
+		self
+			.t
+			.pi
+			.metrics
+			.backend_activation_requests
+			.get_or_create(&crate::telemetry::metrics::ActivationLabels {
+				backend: strng::new(Self::BACKEND).into(),
+				outcome: outcome.into(),
+			})
+			.get()
+	}
+
+	async fn wait_for_pending(&self, want: i64) {
+		tokio::time::timeout(std::time::Duration::from_secs(5), async {
+			while self.pending() != want {
+				tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("pending gauge never reached {want}"));
+	}
+}
+
+fn spawn_mcp_initialize(
+	client: &reqwest::Client,
+	io: SocketAddr,
+) -> tokio::task::JoinHandle<reqwest::Response> {
+	let client = client.clone();
+	tokio::spawn(async move {
+		mcp_json_post(&client, &format!("http://{io}/mcp"), &mcp_initialize_body())
+			.header("mcp-protocol-version", "2025-06-18")
+			.send()
+			.await
+			.unwrap()
+	})
+}
+
+async fn mcp_tools_list(
+	client: &reqwest::Client,
+	io: SocketAddr,
+	session_id: &str,
+) -> reqwest::StatusCode {
+	let body = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
+	mcp_json_post(client, &format!("http://{io}/mcp"), &body)
+		.header("mcp-protocol-version", "2025-06-18")
+		.header("mcp-session-id", session_id)
+		.send()
+		.await
+		.unwrap()
+		.status()
+}
+
+fn mcp_session_id(response: &reqwest::Response) -> String {
+	response
+		.headers()
+		.get("mcp-session-id")
+		.expect("initialize response should include a session id")
+		.to_str()
+		.unwrap()
+		.to_string()
+}
+
+#[tokio::test]
+async fn mcp_service_activation_session_recovery() {
+	use crate::proxy::activation::ActivationOutcome;
+	let mock = mock_streamable_http_server(true).await;
+	let mut m = McpActivation::new(mock.addr, true);
+	let io = m.t.serve_real_listener(BIND_KEY).await;
+	let client = reqwest::Client::new();
+
+	// A cold initialize waits for the Service-targeted policy to see an endpoint.
+	let init = spawn_mcp_initialize(&client, io);
+	m.wait_for_pending(1).await;
+	assert!(!init.is_finished());
+	m.sync(true);
+	let init = init.await.unwrap();
+	assert_eq!(init.status(), reqwest::StatusCode::OK);
+	let session = mcp_session_id(&init);
+	assert_eq!(mock.init_count().await, 1);
+	assert_eq!(m.outcomes(ActivationOutcome::Dispatched), 1);
+
+	// Warm calls on the session go straight to the pinned endpoint.
+	assert_eq!(
+		mcp_tools_list(&client, io, &session).await,
+		reqwest::StatusCode::OK
+	);
+
+	// After scaling to zero the pinned endpoint is gone. The stale session fails fast with 404, so
+	// the client starts a new session, and it does not wake the Service.
+	m.sync(false);
+	assert_eq!(
+		mcp_tools_list(&client, io, &session).await,
+		reqwest::StatusCode::NOT_FOUND
+	);
+	assert_eq!(m.pending(), 0);
+	assert_eq!(m.outcomes(ActivationOutcome::Dispatched), 1);
+	assert_eq!(m.outcomes(ActivationOutcome::Cancelled), 0);
+
+	// A fresh initialize without the old session wakes the Service again.
+	let init = spawn_mcp_initialize(&client, io);
+	m.wait_for_pending(1).await;
+	m.sync(true);
+	let init = init.await.unwrap();
+	assert_eq!(init.status(), reqwest::StatusCode::OK);
+	let new_session = mcp_session_id(&init);
+	assert_ne!(new_session, session);
+	assert_eq!(mock.init_count().await, 2);
+	assert_eq!(m.outcomes(ActivationOutcome::Dispatched), 2);
+	assert_eq!(
+		mcp_tools_list(&client, io, &new_session).await,
+		reqwest::StatusCode::OK
+	);
+	assert_eq!(m.pending(), 0);
+}
+
+#[tokio::test]
+async fn mcp_passthrough_service_activation_holds() {
+	use crate::proxy::activation::ActivationOutcome;
+	let mock = mock_streamable_http_server(false).await;
+	let mut m = McpActivation::new(mock.addr, false);
+	let io = m.t.serve_real_listener(BIND_KEY).await;
+
+	// Well-known OAuth metadata requests to a single target bypass the MCP router.
+	let held = tokio::spawn(async move {
+		reqwest::Client::new()
+			.get(format!(
+				"http://{io}/.well-known/oauth-protected-resource/mcp"
+			))
+			.send()
+			.await
+			.unwrap()
+			.status()
+	});
+	m.wait_for_pending(1).await;
+	assert!(!held.is_finished());
+	m.sync(true);
+	// The mock MCP server has no metadata route, so the upstream answers 404 rather than the
+	// proxy answering 503.
+	assert_eq!(held.await.unwrap(), reqwest::StatusCode::NOT_FOUND);
+	assert_eq!(m.outcomes(ActivationOutcome::Dispatched), 1);
+	assert_eq!(m.pending(), 0);
+}

@@ -52,6 +52,9 @@ pub struct Call {
 	pub connection: ConnectionConfig,
 	/// The target came from a dynamic backend, so loopback destinations are rejected unless allowed.
 	pub dynamic_backend: bool,
+	/// Activation demand for a request that was held for a scaled-to-zero Service. It is released
+	/// right after `requests_active` counts the request, so the sum of the two never reads zero.
+	pub activation_pending: Option<crate::proxy::activation::PendingGaugeGuard>,
 }
 
 pub struct TCPCall {
@@ -705,6 +708,7 @@ impl Client {
 					backend: None,
 				},
 				dynamic_backend,
+				activation_pending: None,
 			})
 			.await
 	}
@@ -809,6 +813,7 @@ impl Client {
 			mut req,
 			target,
 			connection,
+			activation_pending,
 			..
 		} = call;
 		async move {
@@ -879,6 +884,8 @@ impl Client {
 						.clone();
 					metrics::GaugeGuard::new(gauge)
 				});
+			// The request now counts as active, so it no longer needs to count as pending.
+			drop(activation_pending);
 			let key = PoolKey(target.clone(), dest, connection, version);
 			trace!(?req, ?key, "sending request");
 			req.extensions_mut().insert(key);

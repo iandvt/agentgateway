@@ -461,6 +461,8 @@ async fn apply_backend_policies(
 		override_dest: _,
 		// Applied elsewhere
 		health: _,
+		// Applied before endpoint selection
+		activation: _,
 	} = &*backend_call.backend_policies;
 	rp.backend_response_header = response_header_modifier.as_response_policy();
 
@@ -2477,10 +2479,41 @@ async fn build_simple_backend_call(
 	),
 	ProxyError,
 > {
+	// Cold path only: hold client traffic while an activation-enabled Service has no endpoints.
+	// Proxied requests (with a log) and primary PolicyClient calls such as MCP may hold. Policy
+	// callouts and mirrors fail fast, so a callout can never wait on itself. A pinned stateful MCP
+	// endpoint cannot return once its Service scaled to zero, so it fails fast and the client
+	// starts a new session. InferencePool Services are out of scope: their endpoint picker
+	// selects the destination, and passthrough mode bypasses Service endpoints entirely.
+	let mut woken = None;
+	let mut pending = None;
+	if let SimpleBackend::Service(svc, port) = backend
+		&& let Some(activation) = policies.activation.as_ref()
+		&& svc.endpoints.is_empty()
+		&& policies.override_dest.is_none()
+		&& policies.inference_routing.is_none()
+		&& (log.is_some() || req.extensions().get::<PrimaryCall>().is_some())
+	{
+		let request_deadline = req
+			.extensions()
+			.get::<http::filters::RequestDeadline>()
+			.map(|d| d.0);
+		let (current, guard) = Box::pin(proxy::activation::hold_for_endpoints(
+			inputs,
+			activation,
+			svc,
+			*port,
+			request_deadline,
+		))
+		.await?;
+		woken = Some(current);
+		pending = guard;
+	}
 	let (maybe_inference, service_override) =
 		apply_inference_routing(&policies, policy_client, req, log).await?;
 	let backend_call = match backend {
 		SimpleBackend::Service(svc, port) => {
+			let svc = woken.as_ref().unwrap_or(svc);
 			// If user explicitly set auto hostname, we support it for Service.
 			// Otherwise, the implicit default only applies to AgentgatewayBackend.
 			if let Some(auto) = req.extensions_mut().get_mut::<AutoHostname>()
@@ -2488,7 +2521,7 @@ async fn build_simple_backend_call(
 			{
 				auto.target = Some(svc.hostname.clone());
 			}
-			build_service_call(
+			let mut call = build_service_call(
 				inputs,
 				policies,
 				log,
@@ -2497,7 +2530,11 @@ async fn build_simple_backend_call(
 				port,
 				req.uri().host(),
 				hbone_source,
-			)?
+			)?;
+			// An endpoint is selected, so free the hold queue slot. The demand gauge stays with the
+			// call until the upstream client counts the request as active.
+			call.activation_pending = pending.map(proxy::activation::PendingGuard::into_gauge);
+			call
 		},
 		SimpleBackend::Opaque(_, target) => BackendCall::from_shared(target.clone(), policies),
 		SimpleBackend::Aws(_, config) => {
@@ -2753,10 +2790,13 @@ async fn make_backend_call(
 			{
 				let target = super::resolve_simple_backend_with_policies(&be, inputs.as_ref())?;
 				let tgt = target.backend.target();
-				let policies = inputs
-					.stores
-					.read_binds()
-					.sub_backend_policies(tgt, Some(&target.inline_policies));
+				// Use backend_policies (not sub_backend_policies) so policies attached to a Service
+				// without a port, such as activation, apply to the passthrough target.
+				let policies =
+					inputs
+						.stores
+						.read_binds()
+						.backend_policies(tgt, &[&target.inline_policies], None);
 
 				(
 					&Backend::from(target.backend),
@@ -2852,7 +2892,14 @@ async fn make_backend_call(
 					&[&provider_backend.inline_policies],
 					None,
 				);
-				let effective_policies = provider_policies.merge(provider_backend_policies);
+				let mut effective_policies = provider_policies.merge(provider_backend_policies);
+				// Activation does not hold AI provider Services yet. `requests_active` labels a
+				// delegated call with the AI backend name rather than the Service `hostname:port` that
+				// the pending gauge uses, so a scaler summing both per Service would lose the demand as
+				// soon as the request was dispatched and could scale the provider down mid-stream.
+				// Relabelling `requests_active` would break existing AI dashboards, so a cold provider
+				// Service fails fast as it did before activation existed.
+				effective_policies.activation = None;
 
 				build_simple_backend_call(
 					&inputs,
@@ -3365,6 +3412,7 @@ async fn make_backend_call(
 			backend: Some(backend.name()),
 		},
 		dynamic_backend: matches!(backend, Backend::Dynamic(_, _)),
+		activation_pending: backend_call.activation_pending,
 	};
 	let span_target = backend_call.span_target;
 	dtrace::trace(|trace| trace.backend_call_started(&call.target));
@@ -3656,6 +3704,7 @@ pub fn build_service_call(
 			advanced_routing: None,
 			backend_policies,
 			tunnel_proxy: None,
+			activation_pending: None,
 		});
 	}
 
@@ -3841,6 +3890,7 @@ pub fn build_service_call(
 		advanced_routing: BackendCallAdvancedRouting::new(network_gateway, waypoint),
 		backend_policies,
 		tunnel_proxy: None,
+		activation_pending: None,
 	})
 }
 
@@ -5153,6 +5203,8 @@ pub struct BackendCall {
 	advanced_routing: Option<Box<BackendCallAdvancedRouting>>,
 	pub backend_policies: Arc<BackendPolicies>,
 	tunnel_proxy: Option<Box<BackendCall>>,
+	/// Demand for a request that was held for activation, handed to the upstream client.
+	activation_pending: Option<proxy::activation::PendingGaugeGuard>,
 }
 
 impl BackendCall {
@@ -5176,6 +5228,7 @@ impl BackendCall {
 			advanced_routing: None,
 			backend_policies,
 			tunnel_proxy: None,
+			activation_pending: None,
 		}
 	}
 
@@ -5346,6 +5399,11 @@ impl ResponsePolicies {
 /// Marks a request sent by the gateway on its own behalf, which uses the callout proxy.
 #[derive(Clone, Copy)]
 struct Callout;
+
+/// Marks a PolicyClient request that carries client traffic, such as an MCP upstream call, so it
+/// may wait for Service activation like a proxied request.
+#[derive(Clone, Copy)]
+struct PrimaryCall;
 
 #[derive(Debug, Clone)]
 pub struct PolicyClient {
@@ -5703,14 +5761,14 @@ impl PolicyClient {
 			.extensions_mut()
 			.get_or_insert(BackendRequestTimeout(Duration::from_secs(10)));
 		self.record_outbound(&mut req);
-		if !matches!(
-			self.outbound(),
-			Some(OutboundCallLabels {
-				kind: OutboundCallKind::Primary | OutboundCallKind::Mirror,
-				..
-			})
-		) {
-			req.extensions_mut().insert(Callout);
+		match self.outbound().map(|labels| labels.kind) {
+			Some(OutboundCallKind::Primary) => {
+				req.extensions_mut().insert(PrimaryCall);
+			},
+			Some(OutboundCallKind::Mirror) => {},
+			_ => {
+				req.extensions_mut().insert(Callout);
+			},
 		}
 		let mut req = Some(req);
 		Box::pin(async move {

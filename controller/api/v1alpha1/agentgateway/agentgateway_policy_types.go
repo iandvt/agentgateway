@@ -58,6 +58,8 @@ type AgentgatewayPolicyList struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.backend) || !has(self.backend.mcp) || ((!has(self.targetRefs) || !self.targetRefs.exists(t, t.kind == 'AgentgatewayBackend' && has(t.sectionName))) && (!has(self.targetSelectors) || !self.targetSelectors.exists(t, t.kind == 'AgentgatewayBackend' && has(t.sectionName))))",message="backend.mcp may not target an AgentgatewayBackend sectionName"
 // +kubebuilder:validation:XValidation:rule="!has(self.backend) || !has(self.backend.ai) || ((!has(self.targetRefs) || !self.targetRefs.exists(t, t.kind == 'Service')) && (!has(self.targetSelectors) || !self.targetSelectors.exists(t, t.kind == 'Service')))",message="backend.ai may not be used with a Service target"
 // +kubebuilder:validation:XValidation:rule="!has(self.backend) || !has(self.backend.sessionAffinity) || ((!has(self.targetRefs) || !self.targetRefs.exists(t, t.kind == 'AgentgatewayBackend' && has(t.sectionName))) && (!has(self.targetSelectors) || !self.targetSelectors.exists(t, t.kind == 'AgentgatewayBackend' && has(t.sectionName))))",message="backend.sessionAffinity must target the whole AgentgatewayBackend, not an individual AI provider"
+// +kubebuilder:validation:XValidation:rule="!has(self.backend) || !has(self.backend.activation) || !has(self.targetRefs) || self.targetRefs.all(t, t.kind in ['Service', 'HTTPRoute', 'GRPCRoute'])",message="backend.activation may only target a Service, HTTPRoute, or GRPCRoute"
+// +kubebuilder:validation:XValidation:rule="!has(self.backend) || !has(self.backend.activation) || !has(self.targetSelectors) || self.targetSelectors.all(t, t.kind in ['Service', 'HTTPRoute', 'GRPCRoute'])",message="backend.activation may only target a Service, HTTPRoute, or GRPCRoute"
 // +kubebuilder:validation:XValidation:rule="!(has(self.traffic) && has(self.traffic.jwtAuthentication) && has(self.backend) && has(self.backend.mcp) && has(self.backend.mcp.authentication))",message="traffic.jwtAuthentication may not be used with backend.mcp.authentication in the same policy"
 // +kubebuilder:validation:XValidation:rule="has(self.frontend) && has(self.targetRefs) ? self.targetRefs.all(t, t.kind == 'Gateway') : true",message="the 'frontend' field can only target a Gateway"
 // +kubebuilder:validation:XValidation:rule="has(self.frontend) && has(self.targetSelectors) ? self.targetSelectors.all(t, t.kind == 'Gateway') : true",message="the 'frontend' field can only target a Gateway"
@@ -175,6 +177,32 @@ type SessionAffinity struct {
 	// For example, `request.headers["x-session-id"]` or `string(source.address)`.
 	// +required
 	Source CELExpression `json:"source"`
+}
+
+// Holds requests for a Service that has no ready endpoints until an endpoint
+// appears, instead of failing them immediately. This lets a workload that was
+// scaled to zero receive traffic while it starts.
+//
+// Each proxy counts held requests per Service, across all of its ports and
+// routes. A request that waits longer than `maxWait`, or that arrives when the
+// count has reached its `maxPendingRequests`, fails with
+// `503 Service Unavailable`. The route request timeout still applies while a
+// request is held.
+type BackendActivation struct {
+	// Maximum time a request waits for an endpoint. Must be between 1ms and 2m.
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('1ms') && duration(self) <= duration('2m')",message="maxWait must be between 1ms and 2m"
+	// +required
+	MaxWait *Duration `json:"maxWait"`
+
+	// Admission threshold for held requests. Each proxy keeps one held-request
+	// count per Service, shared across all of its ports and routes, and holds a
+	// request only while that count is below the `maxPendingRequests` of the
+	// policy that applies to the request. When policies with different values
+	// apply to one Service, each request is checked against its own value.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1024
+	// +required
+	MaxPendingRequests *int32 `json:"maxPendingRequests"`
 }
 
 // PolicyBackendEndpoint identifies a backend used by policy features.
@@ -393,6 +421,22 @@ type BackendFull struct {
 	// be configured on an individual provider.
 	// +optional
 	SessionAffinity *SessionAffinity `json:"sessionAffinity,omitempty"`
+
+	// Holds requests while the target Service has no ready endpoints.
+	// Only valid when the policy targets a Service, HTTPRoute, or GRPCRoute.
+	// Without sectionName, a Service target applies to all of its ports; setting
+	// a numeric sectionName limits attachment to that port while sharing the
+	// per-Service pending queue. Not supported inline on an `AgentgatewayBackend`.
+	//
+	// Activation applies only to requests sent to a Kubernetes Service upstream.
+	// AI provider and InferencePool Services, mirrors, and policy callouts fail
+	// fast instead of being held. The proxy does not start the workload: an
+	// external autoscaler must scale it from
+	// `agentgateway_backend_activation_pending_requests` and
+	// `agentgateway_requests_active`. A shorter route request timeout still ends
+	// the hold before `maxWait`.
+	// +optional
+	Activation *BackendActivation `json:"activation,omitempty"`
 
 	// Settings for AI workloads. This is only applicable when
 	// connecting to a `Backend` of type `ai`.

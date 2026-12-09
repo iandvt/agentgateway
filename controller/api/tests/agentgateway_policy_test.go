@@ -89,6 +89,22 @@ func TestAttachments(t *testing.T) {
 				SubBackend: false,
 			},
 		},
+		{
+			name: "backend-activation",
+			policy: `backend:
+  activation:
+    maxWait: 30s
+    maxPendingRequests: 10`,
+			attachments: Attachments{
+				Gateway:    false,
+				Port:       false,
+				Listener:   false,
+				Route:      true,
+				RouteRule:  true,
+				Backend:    false,
+				SubBackend: false,
+			},
+		},
 	}
 	tm := `apiVersion: agentgateway.dev/v1alpha1
 kind: AgentgatewayPolicy

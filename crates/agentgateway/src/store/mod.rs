@@ -18,7 +18,7 @@ use std::thread::LocalKey;
 
 pub use binds::{Dump as BindsDump, PreviousState as BindPreviousState};
 pub use discovery::{
-	Dump as DiscoveryDump, LocalWorkload, PreviousState as DiscoveryPreviousState,
+	Dump as DiscoveryDump, EndpointWatch, LocalWorkload, PreviousState as DiscoveryPreviousState,
 	Store as DiscoveryStore, StoreUpdater as DiscoveryStoreUpdater, WorkloadStore,
 };
 pub use policy::{

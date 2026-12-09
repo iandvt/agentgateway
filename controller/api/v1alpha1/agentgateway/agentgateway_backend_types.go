@@ -55,6 +55,7 @@ type AgentgatewayBackendList struct {
 // +kubebuilder:validation:ExactlyOneOf=ai;static;dynamicForwardProxy;mcp;aws;a2a
 // +kubebuilder:validation:XValidation:rule="has(self.policies) && has(self.policies.ai) ? has(self.ai) : true",message="AI policies require AI backend"
 // +kubebuilder:validation:XValidation:rule="has(self.policies) && has(self.policies.mcp) ? has(self.mcp) : true",message="MCP policies require MCP backend"
+// +kubebuilder:validation:XValidation:rule="!has(self.policies) || !has(self.policies.activation)",message="policies.activation is not supported on AgentgatewayBackend. Attach an AgentgatewayPolicy to the Service, HTTPRoute, or GRPCRoute instead"
 type AgentgatewayBackendSpec struct {
 	// Static hostname, IP address, or Unix Domain Socket backend.
 	// +optional

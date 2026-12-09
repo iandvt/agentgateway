@@ -1,0 +1,127 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: other
+  labels:
+    mcp: "true"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-remote
+  namespace: other
+  labels:
+    app: mcp-remote
+spec:
+  ports:
+    - name: mcp
+      port: 8080
+      appProtocol: agentgateway.dev/mcp
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: mcp-remote-be
+  namespace: default
+spec:
+  mcp:
+    targets:
+      - name: tools
+        selector:
+          namespaces:
+            matchLabels:
+              mcp: "true"
+          services:
+            matchLabels:
+              app: mcp-remote
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: mcp-remote-route
+  namespace: default
+spec:
+  parentRefs:
+    - name: test
+  rules:
+    - backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: mcp-remote-be
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: activation
+  namespace: other
+spec:
+  targetRefs:
+    - kind: Service
+      name: mcp-remote
+      group: ""
+  backend:
+    activation:
+      maxWait: 30s
+      maxPendingRequests: 100
+---
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-mcp-backend
+  namespace: other
+spec:
+  from:
+    - group: agentgateway.dev
+      kind: AgentgatewayBackend
+      namespace: default
+  to:
+    - group: ""
+      kind: Service
+
+---
+# Output
+output:
+- gateway:
+    Name: test
+    Namespace: default
+  resource:
+    policy:
+      backend:
+        activation:
+          maxPendingRequests: 100
+          maxWait: 30s
+      key: other/activation:activation:other/mcp-remote.other.svc.cluster.local
+      name:
+        kind: AgentgatewayPolicy
+        name: activation
+        namespace: other
+      target:
+        service:
+          hostname: mcp-remote.other.svc.cluster.local
+          namespace: other
+status:
+- apiVersion: agentgateway.dev/v1alpha1
+  kind: AgentgatewayPolicy
+  metadata:
+    name: activation
+    namespace: other
+  spec: null
+  status:
+    ancestors:
+    - ancestorRef:
+        group: gateway.networking.k8s.io
+        kind: Gateway
+        name: test
+        namespace: default
+      conditions:
+      - lastTransitionTime: fake
+        message: Policy accepted
+        reason: Valid
+        status: "True"
+        type: Accepted
+      - lastTransitionTime: fake
+        message: Attached to all targets
+        reason: Attached
+        status: "True"
+        type: Attached
+      controllerName: agentgateway.dev/agentgateway

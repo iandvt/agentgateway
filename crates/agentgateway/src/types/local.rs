@@ -3253,6 +3253,11 @@ pub struct FilterOrPolicy {
 	#[serde(default, deserialize_with = "de_backend_auth")]
 	#[cfg_attr(feature = "schema", schemars(with = "Option<BackendAuthCompat>"))]
 	backend_auth: Option<LocalBackendAuth>,
+	/// Hold requests while the targeted service has no endpoints, giving an external autoscaler
+	/// time to scale it up from zero. Applies only to `service` and route targets, and is not
+	/// supported in `mcp` policies.
+	#[serde(default)]
+	activation: Option<crate::proxy::activation::Policy>,
 	/// Local rate limits for incoming requests. Each gateway instance enforces its own limit. For a shared limit across instances, configure a remote rate limit service.
 	#[serde(default)]
 	local_rate_limit: Option<LocalRateLimitPolicy>,
@@ -3423,6 +3428,9 @@ async fn convert(
 
 	for p in policies {
 		p.target.validate()?;
+		if p.policy.activation.is_some() {
+			crate::proxy::activation::validate_target(&p.target)?;
+		}
 		let policy_key = p.name.to_string();
 		let backend_target = matches!(p.target, PolicyTarget::Backend(_));
 		let res = split_policies_for_target(
@@ -4309,6 +4317,7 @@ async fn convert_attached_mcp(
 			),
 		}
 	}
+	reject_mcp_activation(mcp_config.policies.as_ref())?;
 	let shared_backend = mcp_config.backend.clone();
 	let shared_policies = mcp_config.policies.clone();
 	if endpoints.is_empty() {
@@ -4349,6 +4358,7 @@ async fn convert_attached_mcp(
 		{
 			bail!("mcp endpoint path {path:?} must be a URL path starting with '/' and must not be '/'");
 		}
+		reject_mcp_activation(policies.as_ref())?;
 		let path = strng::new(path);
 		if seen_paths.contains(&path) {
 			bail!("duplicate mcp endpoint path {path:?}");
@@ -5426,6 +5436,17 @@ async fn convert_llm_config(
 	Ok((bind, routes, all_policies, all_backends))
 }
 
+/// MCP policies attach to the internal MCP backend, not to the Service behind a target, so an
+/// activation policy there would silently do nothing.
+fn reject_mcp_activation(policies: Option<&FilterOrPolicy>) -> anyhow::Result<()> {
+	if policies.is_some_and(|p| p.activation.is_some()) {
+		bail!(
+			"activation is not supported in mcp policies; use a top-level policy targeting the backing service or a route"
+		);
+	}
+	Ok(())
+}
+
 async fn convert_mcp_config(
 	resources: &crate::resource_manager::ResourceFetcher,
 	config: &crate::Config,
@@ -5445,6 +5466,7 @@ async fn convert_mcp_config(
 		policies,
 		endpoints: _,
 	} = mcp_config;
+	reject_mcp_activation(policies.as_ref())?;
 	let port = port.unwrap_or(DEFAULT_MCP_PORT);
 	let route_key = strng::new("mcp:default");
 
@@ -5954,6 +5976,7 @@ pub(crate) async fn split_policies_for_target(
 		backend_tls,
 		backend_tunnel,
 		backend_auth,
+		activation,
 		authorization,
 		local_rate_limit,
 		concurrency_limit,
@@ -6053,6 +6076,10 @@ pub(crate) async fn split_policies_for_target(
 	}
 	if let Some(p) = backend_tunnel {
 		backend_policies.push(BackendTrafficPolicy::Tunnel(p))
+	}
+	if let Some(p) = activation {
+		p.validate()?;
+		backend_policies.push(BackendTrafficPolicy::Activation(p))
 	}
 	if let Some(p) = backend_auth {
 		backend_policies.push(BackendTrafficPolicy::BackendAuth(

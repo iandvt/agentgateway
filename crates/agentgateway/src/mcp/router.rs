@@ -100,7 +100,18 @@ impl App {
 						kind: backend_group_name.kind.as_deref(),
 					};
 					let target_policies = binds.sub_backend_policies(sub_backend_target, inline_pols);
-					let backend_policies = backend_policies.clone().merge(target_policies);
+					let mut backend_policies = backend_policies.clone().merge(target_policies);
+					// Activation attaches to the Service behind a target, which the lookups above do not
+					// read. Take only activation from the Service, at the lowest precedence, so the other
+					// policies that apply to MCP targets are unchanged.
+					if backend_policies.activation.is_none()
+						&& let Some(be) = be.as_ref()
+						&& let SimpleBackend::Service(..) = &be.backend
+					{
+						backend_policies.activation = binds
+							.backend_policies(be.backend.target(), &[], None)
+							.activation;
+					}
 					tracing::trace!("merged policies {:?}", backend_policies);
 					let list_cache = mcp::ListCache::allowed_by(&backend_policies).then(|| mcp::ListCache {
 						fallback: t.list_cache.clone(),

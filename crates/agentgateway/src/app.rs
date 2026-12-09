@@ -186,7 +186,17 @@ pub async fn run_with_ui_assets(
 
 		mcp_state: mcp::App::new(stores.clone(), config.session_encoder.clone()),
 		admission: Default::default(),
+		activation: Default::default(),
 	};
+
+	// Release requests held for scaled-to-zero backends as soon as draining starts. They would
+	// otherwise outlive the termination deadline and have their connections reset.
+	let activation = pi.activation.clone();
+	let activation_drain = drain_rx.clone();
+	tokio::spawn(async move {
+		let _release = activation_drain.wait_for_drain().await;
+		activation.start_drain();
+	});
 
 	let gw = proxy::Gateway::new(Arc::new(pi), drain_rx.clone());
 

@@ -57,6 +57,7 @@ impl Limiter {
 	}
 }
 
+#[derive(Debug)]
 pub struct Permit {
 	// Unlimited permits have no counter to release.
 	active: Option<Arc<AtomicUsize>>,

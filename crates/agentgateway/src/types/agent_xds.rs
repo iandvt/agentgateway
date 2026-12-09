@@ -2713,8 +2713,33 @@ fn backend_policy_from_proto(
 				"retry is not supported for this backend".to_string(),
 			));
 		},
+		// Activation must name the Service or route it holds traffic for, so it is only valid as a
+		// targeted policy. See targeted_policy_from_proto.
+		Some(bps::Kind::Activation(_)) => {
+			return Err(ProtoError::Generic(
+				"activation is only supported as a policy targeting a service or route".to_string(),
+			));
+		},
 		None => return Err(ProtoError::MissingRequiredField),
 	})
+}
+
+fn activation_from_proto(
+	a: &proto::agent::backend_policy_spec::Activation,
+) -> Result<crate::proxy::activation::Policy, ProtoError> {
+	let policy = crate::proxy::activation::Policy {
+		max_wait: a
+			.max_wait
+			.ok_or(ProtoError::MissingRequiredField)?
+			.try_into()?,
+		max_pending_requests: std::num::NonZeroU32::new(a.max_pending_requests).ok_or_else(|| {
+			ProtoError::Generic("activation.maxPendingRequests must be at least 1".to_string())
+		})?,
+	};
+	policy
+		.validate()
+		.map_err(|e| ProtoError::Generic(e.to_string()))?;
+	Ok(policy)
 }
 
 /// Converts the inline policies of an HTTP callout that supports retries. With `skip_invalid`,
@@ -4162,9 +4187,14 @@ pub(crate) fn targeted_policy_from_proto(
 		Some(pol::Kind::Traffic(spec)) => {
 			PolicyType::Traffic(phased_traffic_policy_from_proto(spec, diagnostics)?)
 		},
-		Some(pol::Kind::Backend(spec)) => {
-			PolicyType::Backend(backend_policy_from_proto(spec, diagnostics)?)
-		},
+		Some(pol::Kind::Backend(spec)) => PolicyType::Backend(match &spec.kind {
+			Some(proto::agent::backend_policy_spec::Kind::Activation(a)) => {
+				crate::proxy::activation::validate_target(&target)
+					.map_err(|e| ProtoError::Generic(e.to_string()))?;
+				BackendTrafficPolicy::Activation(activation_from_proto(a)?)
+			},
+			_ => backend_policy_from_proto(spec, diagnostics)?,
+		}),
 		Some(pol::Kind::Frontend(spec)) => {
 			PolicyType::Frontend(frontend_policy_from_proto(spec, diagnostics)?)
 		},
@@ -7239,6 +7269,192 @@ mod tests {
 			spiffe.verify_sans,
 			vec!["spiffe://example.org/ns/default/sa/upstream".to_string()]
 		);
+	}
+
+	#[test]
+	fn activation_policy_from_proto_validates_fields_and_target() {
+		use crate::types::proto::agent::{backend_policy_spec as bps, policy_target as tgt};
+
+		let activation = |max_wait: Option<prost_types::Duration>, max_pending_requests| {
+			proto::agent::BackendPolicySpec {
+				kind: Some(bps::Kind::Activation(bps::Activation {
+					max_wait,
+					max_pending_requests,
+				})),
+			}
+		};
+		let secs = |seconds| Some(prost_types::Duration { seconds, nanos: 0 });
+		let service = |port| {
+			tgt::Kind::Service(tgt::ServiceTarget {
+				namespace: "apps".to_string(),
+				hostname: "checkout.apps.svc.cluster.local".to_string(),
+				port,
+			})
+		};
+		let targeted_spec = |kind, spec| proto::agent::Policy {
+			key: "activation".to_string(),
+			name: None,
+			target: Some(proto::agent::PolicyTarget { kind: Some(kind) }),
+			creation_timestamp: 0,
+			inheritance: proto::agent::policy::Inheritance::Default as i32,
+			kind: Some(proto::agent::policy::Kind::Backend(spec)),
+		};
+
+		let policy = targeted_policy_from_proto(
+			&targeted_spec(service(None), activation(secs(30), 64)),
+			&mut Diagnostics::default(),
+		)
+		.expect("valid activation");
+		let PolicyType::Backend(BackendTrafficPolicy::Activation(policy)) = policy.policy else {
+			panic!("expected an activation policy");
+		};
+		assert_eq!(policy.max_wait, Duration::from_secs(30));
+		assert_eq!(policy.max_pending_requests.get(), 64);
+
+		// Bounds match the CRD: 1ms..=2m and 1..=1024.
+		for valid in [
+			activation(
+				Some(prost_types::Duration {
+					seconds: 0,
+					nanos: 1_000_000,
+				}),
+				1,
+			),
+			activation(secs(120), 1024),
+		] {
+			targeted_policy_from_proto(
+				&targeted_spec(service(None), valid.clone()),
+				&mut Diagnostics::default(),
+			)
+			.unwrap_or_else(|e| panic!("{valid:?} should be valid: {e}"));
+		}
+		for invalid in [
+			activation(None, 1),
+			activation(secs(0), 1),
+			activation(secs(-1), 1),
+			// Mixed signs must be rejected rather than clamped to 500ms.
+			activation(
+				Some(prost_types::Duration {
+					seconds: -5,
+					nanos: 500_000_000,
+				}),
+				1,
+			),
+			activation(
+				Some(prost_types::Duration {
+					seconds: 0,
+					nanos: 999_999,
+				}),
+				1,
+			),
+			activation(
+				Some(prost_types::Duration {
+					seconds: 120,
+					nanos: 1,
+				}),
+				1,
+			),
+			activation(secs(1), 0),
+			activation(secs(1), 1025),
+		] {
+			assert!(
+				targeted_policy_from_proto(
+					&targeted_spec(service(None), invalid.clone()),
+					&mut Diagnostics::default()
+				)
+				.is_err(),
+				"{invalid:?}"
+			);
+		}
+
+		// Inline backend, AI provider, callout, and route backend policy lists cannot carry
+		// activation, because it must name the Service or route it holds traffic for.
+		let inline_err = "activation is only supported as a policy targeting a service or route";
+		let err = backend_policy_from_proto(&activation(secs(30), 64), &mut Diagnostics::default())
+			.unwrap_err();
+		assert!(err.to_string().contains(inline_err), "{err}");
+		let err = backend_policies_from_proto(&[activation(secs(30), 64)], &mut Diagnostics::default())
+			.unwrap_err();
+		assert!(err.to_string().contains(inline_err), "{err}");
+		let inline_backend = proto::agent::Backend {
+			key: "apps/static".to_string(),
+			name: Some(proto::agent::ResourceName {
+				name: "static".to_string(),
+				namespace: "apps".to_string(),
+				kind: None,
+			}),
+			kind: Some(proto::agent::backend::Kind::Static(
+				proto::agent::StaticBackend {
+					host: "127.0.0.1".to_string(),
+					port: 8080,
+					..Default::default()
+				},
+			)),
+			inline_policies: vec![activation(secs(30), 64)],
+		};
+		let err =
+			backend_with_policies_from_proto(&inline_backend, &mut Diagnostics::default()).unwrap_err();
+		assert!(err.to_string().contains(inline_err), "{err}");
+		let route_backend = proto::agent::RouteBackend {
+			backend_policies: vec![activation(secs(30), 64)],
+			..Default::default()
+		};
+		let err =
+			route_backend_reference_from_proto(&route_backend, &mut Diagnostics::default()).unwrap_err();
+		assert!(err.to_string().contains(inline_err), "{err}");
+
+		let targeted = |kind| targeted_spec(kind, activation(secs(30), 64));
+		let route = |route_rule: Option<&str>, kind: &str| {
+			tgt::Kind::Route(tgt::RouteTarget {
+				name: "checkout".to_string(),
+				namespace: "apps".to_string(),
+				route_rule: route_rule.map(str::to_string),
+				kind: kind.to_string(),
+			})
+		};
+		for valid in [
+			service(Some(8080)),
+			service(None),
+			route(None, "HTTPRoute"),
+			route(Some("rule-0"), "GRPCRoute"),
+		] {
+			targeted_policy_from_proto(&targeted(valid.clone()), &mut Diagnostics::default())
+				.unwrap_or_else(|e| panic!("{valid:?} should be a valid activation target: {e}"));
+		}
+		for invalid in [
+			tgt::Kind::Backend(tgt::BackendTarget {
+				name: "checkout".to_string(),
+				namespace: "apps".to_string(),
+				section: None,
+				kind: None,
+			}),
+			tgt::Kind::Gateway(tgt::GatewayTarget {
+				name: "gw".to_string(),
+				namespace: "apps".to_string(),
+				listener: None,
+				port: None,
+			}),
+			tgt::Kind::Gateway(tgt::GatewayTarget {
+				name: "gw".to_string(),
+				namespace: "apps".to_string(),
+				listener: Some("http".to_string()),
+				port: None,
+			}),
+			tgt::Kind::ListenerSet(tgt::ListenerSetTarget {
+				name: "ls".to_string(),
+				namespace: "apps".to_string(),
+				section: None,
+			}),
+		] {
+			let err =
+				targeted_policy_from_proto(&targeted(invalid), &mut Diagnostics::default()).unwrap_err();
+			assert!(
+				err
+					.to_string()
+					.contains("activation policy may only target a service or route"),
+				"{err}"
+			);
+		}
 	}
 
 	#[test]
