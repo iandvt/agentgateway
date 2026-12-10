@@ -90,6 +90,15 @@ func BuildAgwBackendReferences(
 	backend *agentgateway.AgentgatewayBackend,
 ) []*plugins.PolicyAttachment {
 	var attachments []*plugins.PolicyAttachment
+	// Several references can name the same object, such as two MCP targets on one Service, and
+	// the krt collection needs each attachment key at most once per backend.
+	seen := map[string]bool{}
+	add := func(a *plugins.PolicyAttachment) {
+		if key := a.ResourceName(); !seen[key] {
+			seen[key] = true
+			attachments = append(attachments, a)
+		}
+	}
 	self := utils.TypedNamespacedName{
 		Namespace: backend.Namespace, Name: backend.Name,
 		Kind: wellknown.AgentgatewayBackendGVK.Kind,
@@ -99,7 +108,7 @@ func BuildAgwBackendReferences(
 		if plugins.CheckBackendRefGrant(pc, ref, backend.Namespace, gk) != nil {
 			return
 		}
-		attachments = append(attachments, &plugins.PolicyAttachment{
+		add(&plugins.PolicyAttachment{
 			Target: self,
 			Backend: utils.TypedNamespacedName{
 				NamespacedName: types.NamespacedName{Namespace: plugins.DefaultString(ref.Namespace, backend.Namespace), Name: string(ref.Name)},
@@ -130,14 +139,63 @@ func BuildAgwBackendReferences(
 	}
 	if mcp := backend.Spec.MCP; mcp != nil {
 		for _, r := range mcp.Targets {
+			if r.Static != nil && r.Static.BackendRef != nil {
+				// A static backendRef is a Service in the backend's namespace, so it needs no grant.
+				app(gwv1.BackendObjectReference{Name: gwv1.ObjectName(r.Static.BackendRef.Name)})
+			}
 			if r.Static != nil && r.Static.Policies != nil {
 				plugins.BackendReferencesFromBackendPolicy(&agentgateway.BackendFull{
 					BackendSimple: *r.Static.Policies,
 				}, app)
 			}
 		}
+		for _, svc := range mcpSelectedServices(pc, backend.Namespace, mcp.Targets) {
+			add(&plugins.PolicyAttachment{
+				Target:  self,
+				Backend: utils.TypedNamespacedName{NamespacedName: config.NamespacedName(svc), Kind: wellknown.ServiceKind},
+				Source:  self,
+			})
+		}
 	}
 	return attachments
+}
+
+// mcpSelectedServices returns the Services behind the MCP selector targets that
+// TranslateMCPBackends keeps. It reuses TranslateMCPSelectorTargets and
+// dedupeMCPTargets, so a Service that is not granted or that loses a target-name
+// collision gets no reference and no policies attached through this backend.
+func mcpSelectedServices(
+	pc plugins.PolicyCtx,
+	namespace string,
+	targets []agentgateway.McpTargetSelector,
+) []*corev1.Service {
+	var mcpTargets []*api.MCPTarget
+	services := map[*api.MCPTarget]*corev1.Service{}
+	for _, target := range targets {
+		if target.Static != nil {
+			// Static targets always win name collisions, so only their names matter here.
+			mcpTargets = append(mcpTargets, &api.MCPTarget{Name: string(target.Name)})
+		} else if target.Selector != nil {
+			selected, err := TranslateMCPSelectorTargets(pc, namespace, target.Selector)
+			if err != nil {
+				// The backend translator fails the whole MCP backend and reports this
+				// error on the backend status.
+				return nil
+			}
+			for _, t := range selected {
+				services[t.target] = t.service
+				mcpTargets = append(mcpTargets, t.target)
+			}
+		}
+	}
+	winners, _ := dedupeMCPTargets(namespace, mcpTargets, services)
+	var res []*corev1.Service
+	for _, t := range winners {
+		if svc := services[t]; svc != nil {
+			res = append(res, svc)
+		}
+	}
+	return res
 }
 
 func appendLLMProviderBackendReferences(llm *agentgateway.LLMProvider, app func(ref gwv1.BackendObjectReference)) {
