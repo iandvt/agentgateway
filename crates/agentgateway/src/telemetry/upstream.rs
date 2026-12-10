@@ -274,6 +274,7 @@ mod tests {
 				)
 				.into(),
 				dynamic_backend: false,
+				activation_pending: None,
 			})
 			.await
 			.unwrap();

@@ -21,6 +21,7 @@ use crate::HistogramMode;
 use crate::http::substrate::ateattr::{ResumeDisposition, RouteOutcome};
 use crate::mcp::MCPOperation;
 use crate::proxy::ProxyResponseReason;
+use crate::proxy::activation::ActivationOutcome;
 use crate::types::agent::TransportProtocol;
 
 #[derive(Clone, Hash, Default, Debug, PartialEq, Eq, EncodeLabelSet)]
@@ -292,6 +293,12 @@ pub struct BackendLabels {
 }
 
 #[derive(Clone, Hash, Debug, PartialEq, Eq, EncodeLabelSet)]
+pub struct ActivationLabels {
+	pub backend: DefaultedUnknown<RichStrng>,
+	pub outcome: EncodeDisplay<ActivationOutcome>,
+}
+
+#[derive(Clone, Hash, Debug, PartialEq, Eq, EncodeLabelSet)]
 pub struct AdmissionLabels {
 	pub bind: DefaultedUnknown<RichStrng>,
 }
@@ -414,6 +421,12 @@ pub struct Metrics {
 
 	// Number of requests currently waiting for a Substrate actor to become routable.
 	pub substrate_request_parking_active: Gauge,
+
+	// Requests held for a Service with no endpoints, every activation attempt by outcome, and how
+	// long held requests waited.
+	pub backend_activation_pending_requests: Family<BackendLabels, Gauge>,
+	pub backend_activation_hold_duration: Histogram<ActivationLabels>,
+	pub backend_activation_requests: Family<ActivationLabels, counter::Counter>,
 
 	pub label_limits: LabelLimits,
 }
@@ -658,6 +671,30 @@ impl Metrics {
 				);
 				m
 			},
+			backend_activation_pending_requests: {
+				let m = Family::<BackendLabels, Gauge>::default();
+				registry.register(
+					"backend_activation_pending_requests",
+					"Number of requests held waiting for a backend service with no endpoints, including woken requests not yet counted in requests_active",
+					m.clone(),
+				);
+				m
+			},
+			backend_activation_hold_duration: {
+				let m = histogram_family(histogram_mode, &HTTP_REQUEST_DURATION_BUCKET);
+				registry.register_with_unit(
+					"backend_activation_hold_duration",
+					"Time requests spent held waiting for a backend service endpoint, by outcome (seconds). Requests rejected before they were held are not observed",
+					Unit::Seconds,
+					m.clone(),
+				);
+				m
+			},
+			backend_activation_requests: build(
+				&mut registry,
+				"backend_activation_requests",
+				"Total requests that needed activation for a backend service with no endpoints, by outcome: dispatched, max_wait, request_deadline, cancelled, overloaded, service_removed, or draining. Includes requests rejected before they were held",
+			),
 			requests: build(
 				&mut registry,
 				"requests",

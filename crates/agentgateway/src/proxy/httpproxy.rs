@@ -461,6 +461,8 @@ async fn apply_backend_policies(
 		override_dest: _,
 		// Applied elsewhere
 		health: _,
+		// Applied before endpoint selection
+		activation: _,
 	} = &*backend_call.backend_policies;
 	rp.backend_response_header = response_header_modifier.as_response_policy();
 
@@ -2477,10 +2479,45 @@ async fn build_simple_backend_call(
 	),
 	ProxyError,
 > {
+	// Hold client traffic while an activation-enabled Service has no endpoints. Only proxied
+	// requests (with a log) are eligible. Policy callouts and mirrors fail fast, so a callout can
+	// never wait on itself. InferencePool Services are out of scope: their endpoint picker selects
+	// the destination, and passthrough mode bypasses Service endpoints entirely.
+	//
+	// `svc` may predate a discovery rebuild, for example on a retry, so eligible calls decide and
+	// select endpoints from the current Service. Only a cold Service allocates the hold.
+	let mut current = None;
+	let mut pending = None;
+	if let SimpleBackend::Service(svc, port) = backend
+		&& let Some(activation) = policies.activation.as_ref()
+		&& policies.inference_routing.is_none()
+		&& log.is_some()
+	{
+		let latest = proxy::activation::current_service(inputs, &svc.namespaced_hostname());
+		if latest.as_ref().is_some_and(|s| !s.endpoints.is_empty()) {
+			current = latest;
+		} else {
+			let request_deadline = req
+				.extensions()
+				.get::<http::filters::RequestDeadline>()
+				.map(|d| d.0);
+			let (woken, guard) = Box::pin(proxy::activation::hold_for_endpoints(
+				inputs,
+				activation,
+				svc,
+				*port,
+				request_deadline,
+			))
+			.await?;
+			current = Some(woken);
+			pending = guard;
+		}
+	}
 	let (maybe_inference, service_override) =
 		apply_inference_routing(&policies, policy_client, req, log).await?;
 	let backend_call = match backend {
 		SimpleBackend::Service(svc, port) => {
+			let svc = current.as_ref().unwrap_or(svc);
 			// If user explicitly set auto hostname, we support it for Service.
 			// Otherwise, the implicit default only applies to AgentgatewayBackend.
 			if let Some(auto) = req.extensions_mut().get_mut::<AutoHostname>()
@@ -2488,7 +2525,7 @@ async fn build_simple_backend_call(
 			{
 				auto.target = Some(svc.hostname.clone());
 			}
-			build_service_call(
+			let mut call = build_service_call(
 				inputs,
 				policies,
 				log,
@@ -2497,7 +2534,11 @@ async fn build_simple_backend_call(
 				port,
 				req.uri().host(),
 				hbone_source,
-			)?
+			)?;
+			// An endpoint is selected, so free the hold queue slot. The demand gauge stays with the
+			// call until the upstream client counts the request as active.
+			call.activation_pending = pending.map(proxy::activation::PendingGuard::into_gauge);
+			call
 		},
 		SimpleBackend::Opaque(_, target) => BackendCall::from_shared(target.clone(), policies),
 		SimpleBackend::Aws(_, config) => {
@@ -2852,7 +2893,11 @@ async fn make_backend_call(
 					&[&provider_backend.inline_policies],
 					None,
 				);
-				let effective_policies = provider_policies.merge(provider_backend_policies);
+				let mut effective_policies = provider_policies.merge(provider_backend_policies);
+				// AI provider Services are not held. `requests_active` labels a delegated call with the AI
+				// backend name, not the Service `hostname:port` of the pending gauge, so scaler demand
+				// would vanish at dispatch. A cold provider Service fails fast.
+				effective_policies.activation = None;
 
 				build_simple_backend_call(
 					&inputs,
@@ -3365,6 +3410,7 @@ async fn make_backend_call(
 			backend: Some(backend.name()),
 		},
 		dynamic_backend: matches!(backend, Backend::Dynamic(_, _)),
+		activation_pending: backend_call.activation_pending,
 	};
 	let span_target = backend_call.span_target;
 	dtrace::trace(|trace| trace.backend_call_started(&call.target));
@@ -3656,6 +3702,7 @@ pub fn build_service_call(
 			advanced_routing: None,
 			backend_policies,
 			tunnel_proxy: None,
+			activation_pending: None,
 		});
 	}
 
@@ -3841,6 +3888,7 @@ pub fn build_service_call(
 		advanced_routing: BackendCallAdvancedRouting::new(network_gateway, waypoint),
 		backend_policies,
 		tunnel_proxy: None,
+		activation_pending: None,
 	})
 }
 
@@ -5153,6 +5201,8 @@ pub struct BackendCall {
 	advanced_routing: Option<Box<BackendCallAdvancedRouting>>,
 	pub backend_policies: Arc<BackendPolicies>,
 	tunnel_proxy: Option<Box<BackendCall>>,
+	/// Demand for a request that was held for activation, handed to the upstream client.
+	activation_pending: Option<telemetry::metrics::GaugeGuard>,
 }
 
 impl BackendCall {
@@ -5176,6 +5226,7 @@ impl BackendCall {
 			advanced_routing: None,
 			backend_policies,
 			tunnel_proxy: None,
+			activation_pending: None,
 		}
 	}
 

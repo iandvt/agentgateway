@@ -649,10 +649,6 @@ struct EndpointWatchers {
 /// store read guard before awaiting. After every wakeup, re-read the store and re-fetch the
 /// `Service`: its `EndpointSet` is replaced when its load balancer configuration changes.
 #[derive(Debug)]
-#[cfg_attr(
-	not(test),
-	expect(dead_code, reason = "consumed by backend activation in follow-up PR")
-)]
 pub(crate) struct EndpointWatch {
 	key: NamespacedHostname,
 	notify: Arc<Notify>,
@@ -663,10 +659,6 @@ impl EndpointWatch {
 	/// Returns a future that completes on the next notification for this service. Tokio registers
 	/// it for `notify_waiters` when it is created, so it observes every notification sent after
 	/// this call, even before it is first polled.
-	#[cfg_attr(
-		not(test),
-		expect(dead_code, reason = "consumed by backend activation in follow-up PR")
-	)]
 	pub(crate) fn notified(&self) -> Notified<'_> {
 		self.notify.notified()
 	}
@@ -708,10 +700,6 @@ impl StoreUpdater {
 
 	/// Registers interest in `key`. See `EndpointWatch` for the required ordering against
 	/// `read()`.
-	#[cfg_attr(
-		not(test),
-		expect(dead_code, reason = "consumed by backend activation in follow-up PR")
-	)]
 	pub(crate) fn watch_endpoints(&self, key: &NamespacedHostname) -> EndpointWatch {
 		// Count the watch before any store read the caller performs, so a writer that commits
 		// after that read observes non-zero interest once it releases the write lock.
