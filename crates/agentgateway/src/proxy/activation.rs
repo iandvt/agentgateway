@@ -75,6 +75,12 @@ pub(crate) fn validate_target(target: &PolicyTarget) -> anyhow::Result<()> {
 	}
 }
 
+/// Marks a request that must never wait for activation even though it carries client traffic.
+/// The DELETE that ends an upstream MCP session uses it: the session may already be gone, and the
+/// client that owned it may have disconnected, so it must not become scale-up demand.
+#[derive(Clone, Copy)]
+pub(crate) struct NoHold;
+
 /// How an activation attempt ended. Each attempt records exactly one outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActivationOutcome {

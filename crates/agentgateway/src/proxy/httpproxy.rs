@@ -2479,10 +2479,11 @@ async fn build_simple_backend_call(
 	),
 	ProxyError,
 > {
-	// Hold client traffic while an activation-enabled Service has no endpoints. Only proxied
-	// requests (with a log) are eligible. Policy callouts and mirrors fail fast, so a callout can
-	// never wait on itself. InferencePool Services are out of scope: their endpoint picker selects
-	// the destination, and passthrough mode bypasses Service endpoints entirely.
+	// Hold client traffic while an activation-enabled Service has no endpoints. Proxied requests
+	// (with a log) and primary PolicyClient calls such as MCP are eligible. Policy callouts and
+	// mirrors fail fast, so a callout can never wait on itself. InferencePool Services are out of
+	// scope: their endpoint picker selects the destination, and passthrough mode bypasses Service
+	// endpoints entirely.
 	//
 	// `svc` may predate a discovery rebuild, for example on a retry, so eligible calls decide and
 	// select endpoints from the current Service. Only a cold Service allocates the hold.
@@ -2491,11 +2492,15 @@ async fn build_simple_backend_call(
 	if let SimpleBackend::Service(svc, port) = backend
 		&& let Some(activation) = policies.activation.as_ref()
 		&& policies.inference_routing.is_none()
-		&& log.is_some()
+		&& (log.is_some() || req.extensions().get::<PrimaryCall>().is_some())
 	{
 		let latest = proxy::activation::current_service(inputs, &svc.namespaced_hostname());
 		if latest.as_ref().is_some_and(|s| !s.endpoints.is_empty()) {
 			current = latest;
+		} else if policies.override_dest.is_some() {
+			// A pinned stateful MCP endpoint cannot return once its Service scaled to zero, so it
+			// fails fast and the client starts a new session.
+			current = Some(latest.ok_or(ProxyError::NoHealthyEndpoints)?);
 		} else {
 			let request_deadline = req
 				.extensions()
@@ -2794,15 +2799,18 @@ async fn make_backend_call(
 			{
 				let target = super::resolve_simple_backend_with_policies(&be, inputs.as_ref())?;
 				let tgt = target.backend.target();
-				let policies = inputs
-					.stores
-					.read_binds()
-					.sub_backend_policies(tgt, Some(&target.inline_policies));
+				let binds = inputs.stores.read_binds();
+				let mut policies = base_policies
+					.as_ref()
+					.clone()
+					.merge(binds.sub_backend_policies(tgt, Some(&target.inline_policies)));
+				// Route activation wins over the Service's, as in normal Service routing.
+				policies.activation = base_policies
+					.activation
+					.or_else(|| binds.service_activation(&target.backend));
+				drop(binds);
 
-				(
-					&Backend::from(target.backend),
-					Arc::new(base_policies.as_ref().clone().merge(policies)),
-				)
+				(&Backend::from(target.backend), Arc::new(policies))
 			} else {
 				(backend, base_policies)
 			}
@@ -5398,6 +5406,11 @@ impl ResponsePolicies {
 #[derive(Clone, Copy)]
 struct Callout;
 
+/// Marks a PolicyClient request that carries client traffic, such as an MCP upstream call, so it
+/// may wait for Service activation like a proxied request.
+#[derive(Clone, Copy)]
+struct PrimaryCall;
+
 #[derive(Debug, Clone)]
 pub struct PolicyClient {
 	pub inputs: Arc<ProxyInputs>,
@@ -5754,14 +5767,19 @@ impl PolicyClient {
 			.extensions_mut()
 			.get_or_insert(BackendRequestTimeout(Duration::from_secs(10)));
 		self.record_outbound(&mut req);
-		if !matches!(
-			self.outbound(),
-			Some(OutboundCallLabels {
-				kind: OutboundCallKind::Primary | OutboundCallKind::Mirror,
-				..
-			})
-		) {
-			req.extensions_mut().insert(Callout);
+		match self.outbound().map(|labels| labels.kind) {
+			Some(OutboundCallKind::Primary)
+				if req
+					.extensions()
+					.get::<proxy::activation::NoHold>()
+					.is_none() =>
+			{
+				req.extensions_mut().insert(PrimaryCall);
+			},
+			Some(OutboundCallKind::Primary | OutboundCallKind::Mirror) => {},
+			_ => {
+				req.extensions_mut().insert(Callout);
+			},
 		}
 		let mut req = Some(req);
 		Box::pin(async move {

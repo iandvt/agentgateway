@@ -596,6 +596,63 @@ async fn policy_callouts_and_mirrors_fail_fast() {
 	}
 }
 
+/// A stateful MCP session keeps the Service it started with. When the pinned endpoint leaves the
+/// current Service after a rebuild, the call fails fast even though the stale Service still lists
+/// the endpoint and its workload still exists.
+#[tokio::test]
+async fn pinned_call_uses_current_service_membership() {
+	let mut h = Harness::new(policy(Duration::from_secs(30), 4)).await;
+	h.sync(true);
+	let inputs = h.inputs();
+	let stale = current_service(&inputs).await;
+	// The rebuild leaves `stale` with its endpoint. The membership change then removes the
+	// endpoint from the current Service only.
+	h.sync_service(rebuilt_service(), true);
+	let addr = *h.mock.address();
+	let prev = std::mem::take(&mut h.prev);
+	h.prev = inputs
+		.stores
+		.discovery
+		.sync_local(
+			vec![rebuilt_service()],
+			vec![LocalWorkload {
+				services: HashMap::new(),
+				..workload(addr)
+			}],
+			prev,
+		)
+		.unwrap();
+	assert!(!stale.endpoints.is_empty());
+	assert!(current_service(&inputs).await.endpoints.is_empty());
+
+	let client =
+		PolicyClient::new(inputs).with_outbound(OutboundCallKind::Primary, OutboundCallSubtype::Mcp);
+	let policies = crate::store::BackendPolicies {
+		activation: Some(policy(Duration::from_secs(30), 4)),
+		override_dest: Some(addr),
+		..Default::default()
+	};
+	let res = tokio::time::timeout(
+		Duration::from_secs(5),
+		client.call_with_explicit_policies_untraced(
+			checkout_request(),
+			&crate::types::agent::SimpleBackend::Service(stale, PORT),
+			policies,
+		),
+	)
+	.await
+	.expect("pinned calls must not hold");
+	assert!(
+		matches!(res, Err(ProxyError::NoHealthyEndpoints)),
+		"{res:?}"
+	);
+	assert_eq!(h.pending(), 0);
+	for outcome in ALL_OUTCOMES {
+		assert_eq!(h.outcomes(outcome), 0, "{outcome}");
+	}
+	assert!(h.mock.received_requests().await.unwrap().is_empty());
+}
+
 async fn current_service(inputs: &ProxyInputs) -> Arc<Service> {
 	inputs
 		.stores
@@ -1112,6 +1169,39 @@ async fn ai_provider_service_is_not_held() {
 	.await
 	.expect("AI provider Services must fail fast");
 	assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+	assert_eq!(h.pending(), 0);
+	for outcome in ALL_OUTCOMES {
+		assert_eq!(h.outcomes(outcome), 0, "{outcome}");
+	}
+}
+
+#[tokio::test]
+async fn inference_pool_service_is_not_held() {
+	let h = Harness::new(policy(Duration::from_secs(30), 4)).await;
+	let inputs = h.inputs();
+	let svc = current_service(&inputs).await;
+	let client =
+		PolicyClient::new(inputs).with_outbound(OutboundCallKind::Primary, OutboundCallSubtype::Mcp);
+	let policies = crate::store::BackendPolicies {
+		activation: Some(policy(Duration::from_secs(30), 4)),
+		inference_routing: Some(crate::http::ext_proc::InferenceRouting {
+			target: Arc::new(SimpleBackendReference::Invalid),
+			destination_mode: Default::default(),
+			failure_mode: Default::default(),
+		}),
+		..Default::default()
+	};
+	let res = tokio::time::timeout(
+		Duration::from_secs(5),
+		client.call_with_explicit_policies_untraced(
+			checkout_request(),
+			&crate::types::agent::SimpleBackend::Service(svc, PORT),
+			policies,
+		),
+	)
+	.await
+	.expect("InferencePool Services must not hold");
+	assert!(res.is_err(), "{res:?}");
 	assert_eq!(h.pending(), 0);
 	for outcome in ALL_OUTCOMES {
 		assert_eq!(h.outcomes(outcome), 0, "{outcome}");

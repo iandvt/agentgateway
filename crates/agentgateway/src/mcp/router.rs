@@ -100,7 +100,12 @@ impl App {
 						kind: backend_group_name.kind.as_deref(),
 					};
 					let target_policies = binds.sub_backend_policies(sub_backend_target, inline_pols);
-					let backend_policies = backend_policies.clone().merge(target_policies);
+					let mut backend_policies = backend_policies.clone().merge(target_policies);
+					if backend_policies.activation.is_none()
+						&& let Some(be) = be.as_ref()
+					{
+						backend_policies.activation = binds.service_activation(&be.backend);
+					}
 					tracing::trace!("merged policies {:?}", backend_policies);
 					let list_cache = mcp::ListCache::allowed_by(&backend_policies).then(|| mcp::ListCache {
 						fallback: t.list_cache.clone(),

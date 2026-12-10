@@ -30,7 +30,7 @@ use crate::types::agent::{
 	Bind, BindKey, BindProtocol, BindSnapshot, FrontendPolicy, JwtAuthentication, Listener,
 	ListenerKey, ListenerName, ListenerSet, McpAuthentication, PolicyInheritance, PolicyKey,
 	PolicyTarget, Route, RouteBackendReference, RouteGroupKey, RouteKey, RouteName, RouteSet,
-	TCPRoute, TCPRouteSet, TargetedPolicy, TrafficPolicy, UDPRoute,
+	SimpleBackend, TCPRoute, TCPRouteSet, TargetedPolicy, TrafficPolicy, UDPRoute,
 };
 use crate::types::agent_xds::Diagnostics;
 use crate::types::discovery::NamespacedHostname;
@@ -1381,6 +1381,21 @@ impl Store {
 			None,
 			&[],
 		)
+	}
+
+	/// Activation attached to the Service behind `backend`, port-specific before portless. MCP
+	/// targets resolve their policies without the Service, so they take only activation from it,
+	/// below route and backend activation, leaving every other policy unchanged.
+	pub(crate) fn service_activation(
+		&self,
+		backend: &SimpleBackend,
+	) -> Option<crate::proxy::activation::Policy> {
+		let SimpleBackend::Service(..) = backend else {
+			return None;
+		};
+		self
+			.backend_policies(backend.target(), &[], None)
+			.activation
 	}
 
 	pub fn backend_policies(
