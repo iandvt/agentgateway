@@ -3,11 +3,14 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::ops::Deref;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use agent_xds::XdsUpdate;
 use hashbrown::HashMap as HbHashMap;
 use itertools::Itertools;
+use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 use tokio::sync::watch::Sender;
 use tracing::{Level, instrument};
 use types::discovery::{NamespacedHostname, NetworkAddress};
@@ -622,16 +625,150 @@ pub struct Dump {
 	pub services: Vec<Arc<Service>>,
 }
 
+/// Per-service watchers that are woken when a watched service gains endpoints or is deleted.
+///
+/// This is deliberately generic: the store knows nothing about why a caller is waiting.
+#[derive(Debug, Default)]
+struct EndpointWatchers {
+	/// Number of live `EndpointWatch` handles. Writers skip all watcher work while this is zero,
+	/// so discovery updates pay a single relaxed atomic load when nobody is waiting.
+	interest: AtomicUsize,
+	/// Watches on the same service share one `Notify`, paired with the number of live watches on
+	/// that key. The count only changes under this lock, so the last watch to drop removes the
+	/// entry without racing a notifier that briefly holds a clone of the `Notify`.
+	by_service: Mutex<HashMap<NamespacedHostname, (Arc<Notify>, usize)>>,
+}
+
+/// A registration to be woken when a service gains endpoints or is deleted.
+///
+/// Writers notify after committing an update and releasing the write lock, based on the store
+/// state they read at that moment. A notification is therefore a hint to re-read, not a record
+/// of one change: several updates can coalesce into one wakeup, and a wakeup can be spurious.
+///
+/// To avoid lost wakeups, create the `notified()` future before reading the store, then drop the
+/// store read guard before awaiting. After every wakeup, re-read the store and re-fetch the
+/// `Service`: its `EndpointSet` is replaced when its load balancer configuration changes.
+#[derive(Debug)]
+#[cfg_attr(
+	not(test),
+	expect(dead_code, reason = "consumed by backend activation in follow-up PR")
+)]
+pub(crate) struct EndpointWatch {
+	key: NamespacedHostname,
+	notify: Arc<Notify>,
+	watchers: Arc<EndpointWatchers>,
+}
+
+impl EndpointWatch {
+	/// Returns a future that completes on the next notification for this service. Tokio registers
+	/// it for `notify_waiters` when it is created, so it observes every notification sent after
+	/// this call, even before it is first polled.
+	#[cfg_attr(
+		not(test),
+		expect(dead_code, reason = "consumed by backend activation in follow-up PR")
+	)]
+	pub(crate) fn notified(&self) -> Notified<'_> {
+		self.notify.notified()
+	}
+}
+
+impl Drop for EndpointWatch {
+	fn drop(&mut self) {
+		let mut by_service = self
+			.watchers
+			.by_service
+			.lock()
+			.expect("endpoint watchers mutex poisoned");
+		// The entry exists while any watch on this key is live, and this watch is still counted.
+		if let Entry::Occupied(mut e) = by_service.entry(self.key.clone()) {
+			e.get_mut().1 -= 1;
+			if e.get().1 == 0 {
+				e.remove();
+			}
+		}
+		drop(by_service);
+		self.watchers.interest.fetch_sub(1, Ordering::Relaxed);
+	}
+}
+
 #[derive(Clone, Debug)]
 pub struct StoreUpdater {
 	state: Arc<RwLock<Store>>,
+	watchers: Arc<EndpointWatchers>,
 }
 
 impl StoreUpdater {
 	/// Creates a new updater for the given stores.
 	pub fn new(state: Arc<RwLock<Store>>) -> Self {
-		Self { state }
+		Self {
+			state,
+			watchers: Default::default(),
+		}
 	}
+
+	/// Registers interest in `key`. See `EndpointWatch` for the required ordering against
+	/// `read()`.
+	#[cfg_attr(
+		not(test),
+		expect(dead_code, reason = "consumed by backend activation in follow-up PR")
+	)]
+	pub(crate) fn watch_endpoints(&self, key: &NamespacedHostname) -> EndpointWatch {
+		// Count the watch before any store read the caller performs, so a writer that commits
+		// after that read observes non-zero interest once it releases the write lock.
+		self.watchers.interest.fetch_add(1, Ordering::Relaxed);
+		let mut by_service = self
+			.watchers
+			.by_service
+			.lock()
+			.expect("endpoint watchers mutex poisoned");
+		let entry = by_service
+			.entry(key.clone())
+			.or_insert_with(|| (Arc::new(Notify::new()), 0));
+		entry.1 += 1;
+		let notify = entry.0.clone();
+		drop(by_service);
+		EndpointWatch {
+			key: key.clone(),
+			notify,
+			watchers: self.watchers.clone(),
+		}
+	}
+
+	/// Wakes watchers whose service was deleted or now has endpoints. Must be called after the
+	/// write guard is dropped, because it takes a read guard.
+	fn notify_watchers(&self) {
+		if self.watchers.interest.load(Ordering::Relaxed) == 0 {
+			return;
+		}
+		let watched: Vec<(NamespacedHostname, Arc<Notify>)> = self
+			.watchers
+			.by_service
+			.lock()
+			.expect("endpoint watchers mutex poisoned")
+			.iter()
+			.map(|(k, (notify, _))| (k.clone(), notify.clone()))
+			.collect();
+		if watched.is_empty() {
+			return;
+		}
+		let ready: Vec<Arc<Notify>> = {
+			let store = self.read();
+			watched
+				.into_iter()
+				.filter(|(key, _)| {
+					store
+						.services
+						.get_by_namespaced_host(key)
+						.is_none_or(|svc| !svc.endpoints.is_empty())
+				})
+				.map(|(_, notify)| notify)
+				.collect()
+		};
+		for notify in ready {
+			notify.notify_waiters();
+		}
+	}
+
 	#[track_caller]
 	pub fn read(&self) -> crate::store::ReadGuard<'_, Store> {
 		thread_local! {
@@ -670,6 +807,19 @@ impl StoreUpdater {
 		prev: PreviousState,
 	) -> anyhow::Result<PreviousState> {
 		let mut s = self.state.write().expect("mutex acquired");
+		let res = Self::sync_local_locked(&mut s, services, workloads, prev);
+		// notify_watchers takes a read guard, so the write guard must be released first.
+		drop(s);
+		self.notify_watchers();
+		res
+	}
+
+	fn sync_local_locked(
+		s: &mut Store,
+		services: Vec<Service>,
+		workloads: Vec<LocalWorkload>,
+		prev: PreviousState,
+	) -> anyhow::Result<PreviousState> {
 		let mut old_workloads = prev.workloads;
 		let mut old_services = prev.services;
 		let mut next_state = PreviousState {
@@ -753,7 +903,12 @@ impl agent_xds::Handler<XdsAddress> for StoreUpdater {
 			}
 			Ok(())
 		};
-		agent_xds::handle_single_resource(updates, handle)
+		let res = agent_xds::handle_single_resource(updates, handle);
+		// notify_watchers takes a read guard, so the write guard must be released first. Rejected
+		// resources do not roll back accepted ones, so notify regardless of the result.
+		drop(state);
+		self.notify_watchers();
+		res
 	}
 }
 
@@ -771,4 +926,314 @@ pub struct LocalWorkload {
 	pub workload: Workload,
 	#[serde_as(as = "HashMap<_, HashMap<crate::types::discovery::PortKey, _>>")]
 	pub services: HashMap<String, HashMap<u16, u16>>,
+}
+
+#[cfg(test)]
+mod tests {
+	use agent_xds::{Handler, XdsResource};
+	use futures::FutureExt;
+
+	use super::*;
+	use crate::types::discovery::{
+		HealthStatus, LoadBalancer, LoadBalancerHealthPolicy, LoadBalancerMode,
+	};
+	use crate::types::proto::workload::Port;
+
+	const NS: &str = "ns";
+
+	fn key(host: &str) -> NamespacedHostname {
+		NamespacedHostname {
+			namespace: NS.into(),
+			hostname: host.into(),
+		}
+	}
+
+	fn new_updater() -> StoreUpdater {
+		StoreUpdater::new(Arc::new(RwLock::new(Store::new())))
+	}
+
+	fn xds_service(host: &str) -> XdsUpdate<XdsAddress> {
+		XdsUpdate::Update(XdsResource {
+			name: strng::format!("{NS}/{host}"),
+			resource: XdsAddress {
+				r#type: Some(XdsType::Service(XdsService {
+					name: host.into(),
+					namespace: NS.into(),
+					hostname: host.into(),
+					ports: vec![Port {
+						service_port: 80,
+						target_port: 8080,
+						app_protocol: 0,
+					}],
+					..Default::default()
+				})),
+			},
+		})
+	}
+
+	fn xds_workload(uid: &str, host: &str) -> XdsUpdate<XdsAddress> {
+		XdsUpdate::Update(XdsResource {
+			name: uid.into(),
+			resource: XdsAddress {
+				r#type: Some(XdsType::Workload(XdsWorkload {
+					uid: uid.into(),
+					name: uid.into(),
+					namespace: NS.into(),
+					services: HashMap::from([(
+						format!("{NS}/{host}"),
+						crate::types::discovery::port_list_from_ports(HashMap::from([(80, 8080)])),
+					)]),
+					..Default::default()
+				})),
+			},
+		})
+	}
+
+	fn apply(updater: &StoreUpdater, updates: Vec<XdsUpdate<XdsAddress>>) {
+		let mut updates = updates.into_iter();
+		updater
+			.handle(Box::new(&mut updates))
+			.expect("updates accepted");
+	}
+
+	/// `None` when the service does not exist.
+	fn endpoints_empty(updater: &StoreUpdater, host: &str) -> Option<bool> {
+		updater
+			.read()
+			.services
+			.get_by_namespaced_host(&key(host))
+			.map(|svc| svc.endpoints.is_empty())
+	}
+
+	fn local_service(host: &str, load_balancer: Option<LoadBalancer>) -> Service {
+		Service {
+			name: host.into(),
+			namespace: NS.into(),
+			hostname: host.into(),
+			ports: HashMap::from([(80, 8080)]),
+			load_balancer,
+			..Default::default()
+		}
+	}
+
+	fn local_workload(uid: &str, host: &str, status: HealthStatus) -> LocalWorkload {
+		LocalWorkload {
+			workload: Workload {
+				uid: uid.into(),
+				name: uid.into(),
+				namespace: NS.into(),
+				status,
+				..Default::default()
+			},
+			services: HashMap::from([(format!("{NS}/{host}"), HashMap::from([(80, 8080)]))]),
+		}
+	}
+
+	fn watcher_entries(updater: &StoreUpdater) -> usize {
+		updater.watchers.by_service.lock().unwrap().len()
+	}
+
+	fn interest(updater: &StoreUpdater) -> usize {
+		updater.watchers.interest.load(Ordering::Relaxed)
+	}
+
+	#[test]
+	fn register_before_check_wakes_on_first_endpoint() {
+		let updater = new_updater();
+		apply(&updater, vec![xds_service("svc")]);
+
+		let watch = updater.watch_endpoints(&key("svc"));
+		let notified = watch.notified();
+		tokio::pin!(notified);
+		notified.as_mut().enable();
+		// The check happens after registration, and the guard is dropped before waiting.
+		assert_eq!(endpoints_empty(&updater, "svc"), Some(true));
+
+		apply(&updater, vec![xds_workload("w1", "svc")]);
+		assert_eq!(endpoints_empty(&updater, "svc"), Some(false));
+		assert!(
+			notified.as_mut().now_or_never().is_some(),
+			"watcher registered before the check must observe the insert"
+		);
+	}
+
+	#[test]
+	fn service_deletion_wakes_watchers() {
+		let updater = new_updater();
+		apply(&updater, vec![xds_service("svc")]);
+
+		let watch = updater.watch_endpoints(&key("svc"));
+		let notified = watch.notified();
+		tokio::pin!(notified);
+		notified.as_mut().enable();
+
+		apply(
+			&updater,
+			vec![XdsUpdate::Remove(strng::format!("{NS}/svc"))],
+		);
+		assert_eq!(endpoints_empty(&updater, "svc"), None);
+		assert!(notified.as_mut().now_or_never().is_some());
+	}
+
+	#[test]
+	fn unrelated_updates_do_not_wake_watchers() {
+		let updater = new_updater();
+		apply(&updater, vec![xds_service("a"), xds_service("b")]);
+
+		let watch = updater.watch_endpoints(&key("b"));
+		let notified = watch.notified();
+		tokio::pin!(notified);
+		notified.as_mut().enable();
+
+		// Endpoints for another service, and a config update that leaves "b" empty.
+		apply(&updater, vec![xds_workload("w1", "a"), xds_service("b")]);
+		assert!(notified.as_mut().now_or_never().is_none());
+
+		apply(&updater, vec![xds_workload("w2", "b")]);
+		assert!(notified.as_mut().now_or_never().is_some());
+	}
+
+	#[test]
+	fn lb_config_rebuild_wakes_and_replaces_endpoint_set() {
+		let updater = new_updater();
+		// An unhealthy endpoint is excluded under the default OnlyHealthy policy.
+		let workloads = || vec![local_workload("w1", "svc", HealthStatus::Unhealthy)];
+		let prev = updater
+			.sync_local(
+				vec![local_service("svc", None)],
+				workloads(),
+				Default::default(),
+			)
+			.unwrap();
+		assert_eq!(endpoints_empty(&updater, "svc"), Some(true));
+
+		let watch = updater.watch_endpoints(&key("svc"));
+		let notified = watch.notified();
+		tokio::pin!(notified);
+		notified.as_mut().enable();
+		let parked = updater
+			.read()
+			.services
+			.get_by_namespaced_host(&key("svc"))
+			.unwrap();
+
+		let allow_all = LoadBalancer {
+			routing_preferences: vec![],
+			mode: LoadBalancerMode::Standard,
+			health_policy: LoadBalancerHealthPolicy::AllowAll,
+		};
+		updater
+			.sync_local(
+				vec![local_service("svc", Some(allow_all))],
+				workloads(),
+				prev,
+			)
+			.unwrap();
+		assert!(notified.as_mut().now_or_never().is_some());
+
+		// insert_service_internal rebuilt the EndpointSet, so a parked caller must re-fetch.
+		assert!(parked.endpoints.is_empty());
+		assert_eq!(endpoints_empty(&updater, "svc"), Some(false));
+	}
+
+	#[test]
+	fn notify_respects_read_guard_non_reentrancy() {
+		let updater = new_updater();
+		apply(&updater, vec![xds_service("svc")]);
+
+		// Registering while holding a read guard is allowed: watch_endpoints takes no store lock.
+		let watch = {
+			let _guard = updater.read();
+			updater.watch_endpoints(&key("svc"))
+		};
+		assert_eq!(interest(&updater), 1);
+
+		// Both writer paths take a read guard in notify_watchers after releasing the write guard.
+		// The debug ReadGuard depth assertion panics if that guard were ever nested.
+		apply(&updater, vec![xds_workload("w1", "svc")]);
+		updater
+			.sync_local(
+				vec![local_service("local", None)],
+				vec![local_workload("w2", "local", HealthStatus::Healthy)],
+				Default::default(),
+			)
+			.unwrap();
+		// The thread-local depth is back to zero, so a fresh guard is allowed.
+		drop(updater.read());
+		drop(watch);
+	}
+
+	#[test]
+	fn dropping_watches_cleans_up() {
+		let updater = new_updater();
+		assert_eq!(interest(&updater), 0);
+
+		let a = updater.watch_endpoints(&key("svc"));
+		let b = updater.watch_endpoints(&key("svc"));
+		let c = updater.watch_endpoints(&key("other"));
+		assert!(Arc::ptr_eq(&a.notify, &b.notify));
+		assert_eq!(interest(&updater), 3);
+		assert_eq!(watcher_entries(&updater), 2);
+
+		drop(a);
+		assert_eq!(interest(&updater), 2);
+		assert_eq!(watcher_entries(&updater), 2);
+		drop(b);
+		drop(c);
+		assert_eq!(interest(&updater), 0);
+		assert_eq!(watcher_entries(&updater), 0);
+
+		// A watch on a previously dropped key gets a fresh Notify.
+		let d = updater.watch_endpoints(&key("svc"));
+		assert_eq!(watcher_entries(&updater), 1);
+		drop(d);
+		assert_eq!(watcher_entries(&updater), 0);
+	}
+
+	/// Concurrent drops of watches on one key, racing a notifier that briefly clones the shared
+	/// `Notify`, must still leave no entry and no interest behind.
+	#[test]
+	fn concurrent_drops_race_notifier_without_leaking_entries() {
+		let updater = new_updater();
+		apply(
+			&updater,
+			vec![xds_service("svc"), xds_workload("w1", "svc")],
+		);
+		for _ in 0..200 {
+			let watches: Vec<EndpointWatch> = (0..4)
+				.map(|_| updater.watch_endpoints(&key("svc")))
+				.collect();
+			assert_eq!(watcher_entries(&updater), 1);
+			let barrier = std::sync::Barrier::new(watches.len() + 1);
+			std::thread::scope(|s| {
+				for watch in watches {
+					let barrier = &barrier;
+					s.spawn(move || {
+						barrier.wait();
+						drop(watch);
+					});
+				}
+				s.spawn(|| {
+					barrier.wait();
+					updater.notify_watchers();
+				});
+			});
+			assert_eq!(watcher_entries(&updater), 0);
+			assert_eq!(interest(&updater), 0);
+		}
+	}
+
+	#[test]
+	fn clones_share_watchers() {
+		let updater = new_updater();
+		let clone = updater.clone();
+		apply(&updater, vec![xds_service("svc")]);
+
+		let watch = clone.watch_endpoints(&key("svc"));
+		let notified = watch.notified();
+		tokio::pin!(notified);
+		notified.as_mut().enable();
+		apply(&updater, vec![xds_workload("w1", "svc")]);
+		assert!(notified.as_mut().now_or_never().is_some());
+	}
 }

@@ -616,6 +616,27 @@ impl<T: Clone + Sync + Send + 'static> EndpointSet<T> {
 			.unwrap_or_else(|| self.buckets[0].load_full())
 	}
 
+	/// Returns true when no bucket holds any endpoint, active or rejected. Rejected
+	/// (outlier-ejected) endpoints count as present because `select` falls back to them
+	/// when no active endpoint is usable, so an ejected service is not scaled to zero.
+	///
+	/// A nonempty answer is lock-free. Mutators publish buckets one at a time, so `rebucket`
+	/// moving the only endpoint can briefly leave every bucket looking empty. An empty scan is
+	/// therefore confirmed under the mutation lock, which `rebucket` holds for its whole move.
+	pub fn is_empty(&self) -> bool {
+		self.buckets_empty() && {
+			let _mu = self.action_mutex.lock();
+			self.buckets_empty()
+		}
+	}
+
+	fn buckets_empty(&self) -> bool {
+		self.buckets.iter().all(|b| {
+			let group = b.load();
+			group.active.is_empty() && group.rejected.is_empty()
+		})
+	}
+
 	pub fn any<F>(&self, mut f: F) -> bool
 	where
 		F: FnMut(&T) -> bool,
@@ -1619,6 +1640,87 @@ mod tests {
 			.expect("current unevict timer should eventually restore the endpoint");
 		let group = eps.best_bucket();
 		assert_eq!(*group.active.get(&key).unwrap().endpoint, "backend2");
+	}
+
+	#[test]
+	fn endpoint_set_is_empty() {
+		assert!(EndpointSet::<&str>::new_empty(1).is_empty());
+		assert!(EndpointSet::<&str>::new_empty(3).is_empty());
+		assert!(EndpointSet::<&str>::new(vec![]).is_empty());
+
+		let eps = EndpointSet::new(vec![vec![(strng::new("ep1"), "backend1")]]);
+		assert!(!eps.is_empty());
+
+		// An endpoint in a lower priority bucket still makes the set non-empty.
+		let eps = EndpointSet::<&str>::new_empty(3);
+		eps.insert_key(strng::new("ep1"), "backend1", 2);
+		assert!(!eps.is_empty());
+	}
+
+	#[test]
+	fn endpoint_set_is_empty_transitions() {
+		let eps = EndpointSet::<&str>::new_empty(2);
+		assert!(eps.is_empty());
+		eps.insert_key(strng::new("ep1"), "backend1", 1);
+		assert!(!eps.is_empty());
+		eps.insert_key(strng::new("ep2"), "backend2", 0);
+		eps.remove(strng::new("ep1"));
+		assert!(!eps.is_empty());
+		eps.remove(strng::new("ep2"));
+		assert!(eps.is_empty());
+	}
+
+	#[tokio::test]
+	async fn endpoint_set_with_only_rejected_endpoint_is_not_empty() {
+		tokio::time::pause();
+		let key: Strng = "ep1".into();
+		let eps = EndpointSet::new(vec![vec![(key.clone(), "backend1")]]);
+
+		eps.evict(key.clone(), Instant::now() + Duration::from_secs(60));
+		yield_until(|| eps.best_bucket().rejected.contains_key(&key))
+			.await
+			.expect("endpoint should be evicted");
+		let group = eps.best_bucket();
+		assert!(group.active.is_empty());
+		assert!(!group.rejected.is_empty());
+		assert!(
+			!eps.is_empty(),
+			"an outlier-ejected endpoint must not count as scaled to zero"
+		);
+
+		// Removing the ejected endpoint makes the set empty.
+		eps.remove(key.clone());
+		assert!(eps.is_empty());
+	}
+
+	/// `rebucket` publishes buckets one at a time. A reader that scans between the source and
+	/// destination stores sees no endpoint anywhere, and must wait for the move rather than report
+	/// a scaled-to-zero set.
+	#[tokio::test]
+	async fn endpoint_set_is_not_empty_during_rebucket() {
+		let eps = EndpointSet::<&'static str>::new_empty(2);
+		install(&eps, 0, build_group(&["a"], &[]));
+
+		// Replay rebucket's move of "a" from bucket 0 to bucket 1 while holding its lock, pausing
+		// after the source bucket is cleared.
+		let moved = eps.buckets[0].load_full();
+		let mu = eps.action_mutex.lock();
+		eps.buckets[0].store(Arc::new(EndpointGroup::default()));
+		std::thread::scope(|s| {
+			let reader = s.spawn(|| eps.is_empty());
+			std::thread::sleep(Duration::from_millis(50));
+			assert!(
+				!reader.is_finished(),
+				"an empty scan must wait for the in-flight move"
+			);
+			eps.buckets[1].store(moved);
+			drop(mu);
+			assert!(
+				!reader.join().unwrap(),
+				"the moved endpoint is still present"
+			);
+		});
+		assert!(!eps.is_empty());
 	}
 
 	async fn yield_until(mut f: impl FnMut() -> bool) -> Result<(), ()> {
