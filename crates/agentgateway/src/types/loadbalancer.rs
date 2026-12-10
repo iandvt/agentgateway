@@ -616,6 +616,25 @@ impl<T: Clone + Sync + Send + 'static> EndpointSet<T> {
 			.unwrap_or_else(|| self.buckets[0].load_full())
 	}
 
+	/// Returns true when no bucket holds an endpoint. Ejected endpoints count, because `select`
+	/// falls back to them.
+	///
+	/// A non-empty scan returns without locking. An empty scan is confirmed under the mutation
+	/// lock, because `rebucket` can briefly leave every bucket empty while moving an endpoint.
+	pub fn is_empty(&self) -> bool {
+		self.buckets_empty() && {
+			let _mu = self.action_mutex.lock();
+			self.buckets_empty()
+		}
+	}
+
+	fn buckets_empty(&self) -> bool {
+		self.buckets.iter().all(|b| {
+			let group = b.load();
+			group.active.is_empty() && group.rejected.is_empty()
+		})
+	}
+
 	pub fn any<F>(&self, mut f: F) -> bool
 	where
 		F: FnMut(&T) -> bool,
@@ -1619,6 +1638,84 @@ mod tests {
 			.expect("current unevict timer should eventually restore the endpoint");
 		let group = eps.best_bucket();
 		assert_eq!(*group.active.get(&key).unwrap().endpoint, "backend2");
+	}
+
+	#[test]
+	fn endpoint_set_is_empty() {
+		assert!(EndpointSet::<&str>::new_empty(1).is_empty());
+		assert!(EndpointSet::<&str>::new_empty(3).is_empty());
+		assert!(EndpointSet::<&str>::new(vec![]).is_empty());
+
+		let eps = EndpointSet::new(vec![vec![(strng::new("ep1"), "backend1")]]);
+		assert!(!eps.is_empty());
+
+		// An endpoint in a lower priority bucket still makes the set non-empty.
+		let eps = EndpointSet::<&str>::new_empty(3);
+		eps.insert_key(strng::new("ep1"), "backend1", 2);
+		assert!(!eps.is_empty());
+	}
+
+	#[test]
+	fn endpoint_set_is_empty_transitions() {
+		let eps = EndpointSet::<&str>::new_empty(2);
+		assert!(eps.is_empty());
+		eps.insert_key(strng::new("ep1"), "backend1", 1);
+		assert!(!eps.is_empty());
+		eps.insert_key(strng::new("ep2"), "backend2", 0);
+		eps.remove(strng::new("ep1"));
+		assert!(!eps.is_empty());
+		eps.remove(strng::new("ep2"));
+		assert!(eps.is_empty());
+	}
+
+	#[tokio::test]
+	async fn endpoint_set_with_only_rejected_endpoint_is_not_empty() {
+		tokio::time::pause();
+		let key: Strng = "ep1".into();
+		let eps = EndpointSet::new(vec![vec![(key.clone(), "backend1")]]);
+
+		eps.evict(key.clone(), Instant::now() + Duration::from_secs(60));
+		yield_until(|| eps.best_bucket().rejected.contains_key(&key))
+			.await
+			.expect("endpoint should be evicted");
+		let group = eps.best_bucket();
+		assert!(group.active.is_empty());
+		assert!(!group.rejected.is_empty());
+		assert!(
+			!eps.is_empty(),
+			"an outlier-ejected endpoint must not count as scaled to zero"
+		);
+
+		// Removing the ejected endpoint makes the set empty.
+		eps.remove(key.clone());
+		assert!(eps.is_empty());
+	}
+
+	#[test]
+	fn endpoint_set_is_not_empty_during_rebucket() {
+		let eps = EndpointSet::<&'static str>::new_empty(2);
+		install(&eps, 0, build_group(&["a"], &[]));
+
+		// Replay rebucket moving "a" from bucket 0 to bucket 1, paused between the two stores.
+		let moved = eps.buckets[0].load_full();
+		let mu = eps.action_mutex.lock();
+		eps.buckets[0].store(Arc::new(EndpointGroup::default()));
+		assert!(eps.buckets_empty(), "the lock-free scan sees the gap");
+		let started = std::sync::Barrier::new(2);
+		std::thread::scope(|s| {
+			let reader = s.spawn(|| {
+				started.wait();
+				eps.is_empty()
+			});
+			started.wait();
+			// With every bucket empty and the lock held, the reader cannot return, so these
+			// assertions hold for any scheduling. The sleep only lets it reach the lock.
+			std::thread::sleep(Duration::from_millis(10));
+			assert!(!reader.is_finished());
+			eps.buckets[1].store(moved);
+			drop(mu);
+			assert!(!reader.join().unwrap());
+		});
 	}
 
 	async fn yield_until(mut f: impl FnMut() -> bool) -> Result<(), ()> {
