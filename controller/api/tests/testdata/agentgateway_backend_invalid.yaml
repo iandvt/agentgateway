@@ -398,3 +398,17 @@ spec:
         host: mcp.example.com
         port: 80
       condition: 'jwt.sub == "admin"'
+---
+_err: policies.activation is not supported on AgentgatewayBackend
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: inline-activation
+spec:
+  static:
+    host: scaled.example.com
+    port: 80
+  policies:
+    activation:
+      maxWait: 30s
+      maxPendingRequests: 10

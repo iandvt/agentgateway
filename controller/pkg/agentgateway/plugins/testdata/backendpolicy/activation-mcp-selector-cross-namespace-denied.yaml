@@ -1,0 +1,94 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: other
+  labels:
+    mcp: "true"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-remote
+  namespace: other
+  labels:
+    app: mcp-remote
+spec:
+  ports:
+    - name: mcp
+      port: 8080
+      appProtocol: agentgateway.dev/mcp
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: mcp-remote-be
+  namespace: default
+spec:
+  mcp:
+    targets:
+      - name: tools
+        selector:
+          namespaces:
+            matchLabels:
+              mcp: "true"
+          services:
+            matchLabels:
+              app: mcp-remote
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: mcp-remote-route
+  namespace: default
+spec:
+  parentRefs:
+    - name: test
+  rules:
+    - backendRefs:
+        - group: agentgateway.dev
+          kind: AgentgatewayBackend
+          name: mcp-remote-be
+---
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayPolicy
+metadata:
+  name: activation
+  namespace: other
+spec:
+  targetRefs:
+    - kind: Service
+      name: mcp-remote
+      group: ""
+  backend:
+    activation:
+      maxWait: 30s
+      maxPendingRequests: 100
+
+---
+# Output
+output: []
+status:
+- apiVersion: agentgateway.dev/v1alpha1
+  kind: AgentgatewayPolicy
+  metadata:
+    name: activation
+    namespace: other
+  spec: null
+  status:
+    ancestors:
+    - ancestorRef:
+        group: agentgateway.dev
+        name: StatusSummary
+      conditions:
+      - lastTransitionTime: fake
+        message: Policy accepted
+        reason: Valid
+        status: "True"
+        type: Accepted
+      - lastTransitionTime: fake
+        message: 'Policy is not attached: Service other/mcp-remote is not attached
+          to any Gateway'
+        reason: Pending
+        status: "False"
+        type: Attached
+      controllerName: agentgateway.dev/agentgateway

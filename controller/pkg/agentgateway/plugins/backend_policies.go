@@ -41,6 +41,7 @@ const (
 	mcpGuardrailsPolicySuffix        = ":mcp-guardrails"
 	healthPolicySuffix               = ":health"
 	sessionAffinityPolicySuffix      = ":session-affinity"
+	activationPolicySuffix           = ":activation"
 )
 
 func translateAwsSessionTags(tags []agentgateway.AwsSessionTag) []*api.AwsSessionTag {
@@ -125,6 +126,18 @@ func TranslateInlineBackendPolicy(
 	namespace string,
 	policy *agentgateway.BackendFull,
 ) ([]*api.BackendPolicySpec, error) {
+	var activationErr error
+	if policy != nil && policy.Activation != nil {
+		// Inline policies have no Service target, and the data plane rejects an
+		// inline activation policy. Admission already rejects it on an
+		// AgentgatewayBackend, so this only guards objects that bypassed admission.
+		// Drop it and report the error instead of sending a policy the data plane
+		// would reject.
+		activationErr = errors.New("backend activation is not supported on inline backend policies (attach an AgentgatewayPolicy to the Service, HTTPRoute, or GRPCRoute instead)")
+		p := *policy
+		p.Activation = nil
+		policy = &p
+	}
 	dummy := &agentgateway.AgentgatewayPolicy{
 		Name:      "inline_policy",
 		Namespace: namespace,
@@ -133,7 +146,7 @@ func TranslateInlineBackendPolicy(
 	res, err := translateBackendPolicyToAgw(ctx, dummy)
 	return slices.MapFilter(res, func(e *api.Policy) **api.BackendPolicySpec {
 		return new(e.GetBackend())
-	}), err
+	}), errors.Join(activationErr, err)
 }
 
 func translateBackendPolicyToAgw(
@@ -183,6 +196,10 @@ func translateBackendPolicyToAgw(
 
 	if s := backend.SessionAffinity; s != nil {
 		appendPolicy("backendSessionAffinity")(translateBackendSessionAffinityPolicy(policy))
+	}
+
+	if s := backend.Activation; s != nil {
+		appendPolicy("backendActivation")(translateBackendActivationPolicy(policy))
 	}
 
 	if s := backend.Transformation; s != nil {
@@ -437,6 +454,33 @@ func translateBackendSessionAffinityPolicy(policy *agentgateway.AgentgatewayPoli
 			},
 		},
 	}, err
+}
+
+func translateBackendActivationPolicy(policy *agentgateway.AgentgatewayPolicy) (*api.Policy, error) {
+	activation := policy.Spec.Backend.Activation
+	// Admission enforces these CRD bounds. Repeat them for a policy that bypassed
+	// admission rather than sending a value the data plane would refuse.
+	if activation.MaxWait == nil || activation.MaxWait.Duration < time.Millisecond || activation.MaxWait.Duration > 2*time.Minute {
+		return nil, errors.New("backend activation maxWait must be set and between 1ms and 2m")
+	}
+	if activation.MaxPendingRequests == nil || *activation.MaxPendingRequests < 1 || *activation.MaxPendingRequests > 1024 {
+		return nil, errors.New("backend activation maxPendingRequests must be set and between 1 and 1024")
+	}
+
+	return &api.Policy{
+		Key:  policy.Namespace + "/" + policy.Name + activationPolicySuffix,
+		Name: TypedResourceName(wellknown.AgentgatewayPolicyGVK.Kind, policy),
+		Kind: &api.Policy_Backend{
+			Backend: &api.BackendPolicySpec{
+				Kind: &api.BackendPolicySpec_Activation_{
+					Activation: &api.BackendPolicySpec_Activation{
+						MaxWait:            durationpb.New(activation.MaxWait.Duration),
+						MaxPendingRequests: uint32(*activation.MaxPendingRequests), //nolint:gosec // G115: checked to be between 1 and 1024 above
+					},
+				},
+			},
+		},
+	}, nil
 }
 
 func translateBackendTCP(policy *agentgateway.AgentgatewayPolicy, name string) *api.Policy {
